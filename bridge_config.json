@@ -1,0 +1,43 @@
+{
+  "connections": [
+    {
+      "name": "RFID",
+      "enabled": true,
+      "serial_port": "COM4",
+      "baudrate": 9600,
+      "bytesize": 8,
+      "parity": "N",
+      "stopbits": 1,
+      "serial_timeout_s": 0.2,
+      "encoding": "utf-8",
+      "ws_host": "0.0.0.0",
+      "ws_port": 8765,
+      "ws_path": "/",
+      "allow_origins": null,
+      "send_json": true,
+      "include_raw_bytes_b64": false,
+      "allow_write_to_serial": false,
+      "log_level": "INFO"
+    },
+    {
+      "name": "reciver",
+      "enabled": true,
+      "serial_port": "COM3",
+      "baudrate": 115200,
+      "bytesize": 8,
+      "parity": "N",
+      "stopbits": 1,
+      "serial_timeout_s": 0.2,
+      "encoding": "utf-8",
+      "ws_host": "0.0.0.0",
+      "ws_port": 8775,
+      "ws_path": "/",
+      "allow_origins": null,
+      "send_json": true,
+      "include_raw_bytes_b64": false,
+      "allow_write_to_serial": false,
+      "log_level": "INFO"
+    }
+  ],
+  "log_level": "INFO"
+}

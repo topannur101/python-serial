@@ -1,0 +1,415 @@
+import asyncio
+import json
+import logging
+import queue
+import threading
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Optional
+
+import tkinter as tk
+from tkinter import messagebox, ttk
+from tkinter.scrolledtext import ScrolledText
+
+from serial.tools import list_ports
+
+from bridge import BridgeConfig, SerialWebSocketBridge
+
+
+class TkLogHandler(logging.Handler):
+    def __init__(self, q: "queue.Queue[str]") -> None:
+        super().__init__()
+        self._q = q
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record)
+        except Exception:
+            msg = record.getMessage()
+        try:
+            self._q.put_nowait(msg)
+        except Exception:
+            pass
+
+
+class BridgeRunner:
+    def __init__(self, log_queue: "queue.Queue[str]") -> None:
+        self._log_queue = log_queue
+        self._thread: Optional[threading.Thread] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._bridge: Optional[SerialWebSocketBridge] = None
+        self._running = threading.Event()
+        self._lock = threading.Lock()
+
+    def is_running(self) -> bool:
+        return self._running.is_set()
+
+    def start(self, cfg: BridgeConfig) -> None:
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                raise RuntimeError("Bridge is already running")
+
+            self._thread = threading.Thread(target=self._thread_main, args=(cfg,), daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        with self._lock:
+            loop = self._loop
+            bridge = self._bridge
+            if not loop or not bridge:
+                return
+
+            def _request_close() -> None:
+                asyncio.create_task(bridge.close())
+
+            try:
+                loop.call_soon_threadsafe(_request_close)
+            except Exception:
+                pass
+
+    def _thread_main(self, cfg: BridgeConfig) -> None:
+        loop = asyncio.new_event_loop()
+        self._loop = loop
+        asyncio.set_event_loop(loop)
+
+        bridge = SerialWebSocketBridge(cfg)
+        self._bridge = bridge
+        self._running.set()
+
+        try:
+            loop.run_until_complete(bridge.run())
+        except Exception as e:
+            logging.exception("Bridge stopped with error: %s", e)
+        finally:
+            try:
+                loop.run_until_complete(bridge.close())
+            except Exception:
+                pass
+            try:
+                loop.stop()
+                loop.close()
+            except Exception:
+                pass
+            self._running.clear()
+            self._bridge = None
+            self._loop = None
+
+
+class App:
+    CONFIG_PATH = Path(__file__).with_name("bridge_config.json")
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title("Serial → WebSocket Bridge (GUI)")
+        self.root.geometry("920x640")
+
+        self._log_queue: "queue.Queue[str]" = queue.Queue(maxsize=2000)
+        self._runner = BridgeRunner(self._log_queue)
+
+        self._build_ui()
+        self._setup_logging("INFO")
+        self._load_config(best_effort=True)
+
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._poll_logs()
+        self._refresh_ports()
+        self._update_buttons()
+
+    def _setup_logging(self, level: str) -> None:
+        root_logger = logging.getLogger()
+        root_logger.setLevel(getattr(logging, level.upper(), logging.INFO))
+
+        handler = TkLogHandler(self._log_queue)
+        handler.setLevel(logging.DEBUG)
+        handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
+
+        for h in list(root_logger.handlers):
+            root_logger.removeHandler(h)
+        root_logger.addHandler(handler)
+
+    def _build_ui(self) -> None:
+        self.frm = ttk.Frame(self.root, padding=10)
+        self.frm.pack(fill="both", expand=True)
+
+        self.frm.columnconfigure(0, weight=1)
+        self.frm.columnconfigure(1, weight=1)
+        self.frm.rowconfigure(3, weight=1)
+
+        serial_box = ttk.LabelFrame(self.frm, text="Serial", padding=10)
+        ws_box = ttk.LabelFrame(self.frm, text="WebSocket", padding=10)
+        options_box = ttk.LabelFrame(self.frm, text="Options", padding=10)
+        log_box = ttk.LabelFrame(self.frm, text="Logs", padding=10)
+
+        serial_box.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=(0, 8))
+        ws_box.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=(0, 8))
+        options_box.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(0, 8))
+        log_box.grid(row=3, column=0, columnspan=2, sticky="nsew")
+
+        serial_box.columnconfigure(1, weight=1)
+        ws_box.columnconfigure(1, weight=1)
+        options_box.columnconfigure(1, weight=1)
+        options_box.columnconfigure(3, weight=1)
+        log_box.columnconfigure(0, weight=1)
+        log_box.rowconfigure(0, weight=1)
+
+        # Serial
+        ttk.Label(serial_box, text="Port").grid(row=0, column=0, sticky="w")
+        self.var_serial_port = tk.StringVar(value="COM3")
+        self.cmb_serial_port = ttk.Combobox(serial_box, textvariable=self.var_serial_port, values=[], width=18)
+        self.cmb_serial_port.grid(row=0, column=1, sticky="ew", padx=(8, 8))
+        ttk.Button(serial_box, text="Refresh", command=self._refresh_ports).grid(row=0, column=2, sticky="e")
+
+        ttk.Label(serial_box, text="Baudrate").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.var_baudrate = tk.StringVar(value="9600")
+        ttk.Entry(serial_box, textvariable=self.var_baudrate, width=10).grid(row=1, column=1, sticky="w", padx=(8, 0), pady=(8, 0))
+
+        ttk.Label(serial_box, text="Bytesize").grid(row=2, column=0, sticky="w", pady=(8, 0))
+        self.var_bytesize = tk.StringVar(value="8")
+        ttk.Entry(serial_box, textvariable=self.var_bytesize, width=10).grid(row=2, column=1, sticky="w", padx=(8, 0), pady=(8, 0))
+
+        ttk.Label(serial_box, text="Parity").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        self.var_parity = tk.StringVar(value="N")
+        ttk.Combobox(serial_box, textvariable=self.var_parity, values=["N", "E", "O", "M", "S"], width=6, state="readonly").grid(
+            row=3, column=1, sticky="w", padx=(8, 0), pady=(8, 0)
+        )
+
+        ttk.Label(serial_box, text="Stopbits").grid(row=4, column=0, sticky="w", pady=(8, 0))
+        self.var_stopbits = tk.StringVar(value="1")
+        ttk.Combobox(serial_box, textvariable=self.var_stopbits, values=["1", "1.5", "2"], width=6, state="readonly").grid(
+            row=4, column=1, sticky="w", padx=(8, 0), pady=(8, 0)
+        )
+
+        ttk.Label(serial_box, text="Timeout (s)").grid(row=5, column=0, sticky="w", pady=(8, 0))
+        self.var_serial_timeout = tk.StringVar(value="0.2")
+        ttk.Entry(serial_box, textvariable=self.var_serial_timeout, width=10).grid(row=5, column=1, sticky="w", padx=(8, 0), pady=(8, 0))
+
+        ttk.Label(serial_box, text="Encoding").grid(row=6, column=0, sticky="w", pady=(8, 0))
+        self.var_encoding = tk.StringVar(value="utf-8")
+        ttk.Entry(serial_box, textvariable=self.var_encoding).grid(row=6, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+
+        # WebSocket
+        ttk.Label(ws_box, text="Host").grid(row=0, column=0, sticky="w")
+        self.var_ws_host = tk.StringVar(value="0.0.0.0")
+        ttk.Entry(ws_box, textvariable=self.var_ws_host).grid(row=0, column=1, sticky="ew", padx=(8, 0))
+
+        ttk.Label(ws_box, text="Port").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.var_ws_port = tk.StringVar(value="8765")
+        ttk.Entry(ws_box, textvariable=self.var_ws_port, width=10).grid(row=1, column=1, sticky="w", padx=(8, 0), pady=(8, 0))
+
+        ttk.Label(ws_box, text="Path").grid(row=2, column=0, sticky="w", pady=(8, 0))
+        self.var_ws_path = tk.StringVar(value="/")
+        ttk.Entry(ws_box, textvariable=self.var_ws_path).grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+
+        ttk.Label(ws_box, text="Allow Origins").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        self.var_allow_origins = tk.StringVar(value="")
+        ttk.Entry(ws_box, textvariable=self.var_allow_origins).grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+        ttk.Label(ws_box, text='(comma separated, optional)').grid(row=4, column=1, sticky="w", padx=(8, 0))
+
+        # Options
+        self.var_raw = tk.BooleanVar(value=False)
+        self.var_include_raw_b64 = tk.BooleanVar(value=False)
+        self.var_allow_write = tk.BooleanVar(value=False)
+        self.var_log_level = tk.StringVar(value="INFO")
+
+        ttk.Checkbutton(options_box, text="Send raw text (not JSON)", variable=self.var_raw).grid(row=0, column=0, sticky="w")
+        ttk.Checkbutton(options_box, text="Include raw bytes (base64) in JSON", variable=self.var_include_raw_b64).grid(
+            row=1, column=0, sticky="w", pady=(6, 0)
+        )
+        ttk.Checkbutton(options_box, text="Allow WebSocket client write → serial", variable=self.var_allow_write).grid(
+            row=2, column=0, sticky="w", pady=(6, 0)
+        )
+
+        ttk.Label(options_box, text="Log level").grid(row=0, column=2, sticky="e", padx=(10, 0))
+        cmb_log = ttk.Combobox(options_box, textvariable=self.var_log_level, values=["DEBUG", "INFO", "WARNING", "ERROR"], width=10, state="readonly")
+        cmb_log.grid(row=0, column=3, sticky="w", padx=(8, 0))
+        cmb_log.bind("<<ComboboxSelected>>", lambda _e: self._setup_logging(self.var_log_level.get()))
+
+        # Actions
+        actions = ttk.Frame(self.frm)
+        actions.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        actions.columnconfigure(3, weight=1)
+
+        self.lbl_status = ttk.Label(actions, text="Status: stopped")
+        self.lbl_status.grid(row=0, column=0, sticky="w")
+
+        self.btn_start = ttk.Button(actions, text="Start", command=self._start)
+        self.btn_stop = ttk.Button(actions, text="Stop", command=self._stop)
+        self.btn_save = ttk.Button(actions, text="Save config", command=self._save_config)
+        self.btn_load = ttk.Button(actions, text="Load config", command=self._load_config)
+
+        self.btn_start.grid(row=0, column=1, padx=(12, 0))
+        self.btn_stop.grid(row=0, column=2, padx=(8, 0))
+        self.btn_save.grid(row=0, column=4, sticky="e")
+        self.btn_load.grid(row=0, column=5, sticky="e", padx=(8, 0))
+
+        # Logs
+        self.txt_logs = ScrolledText(log_box, height=10, wrap="word")
+        self.txt_logs.grid(row=0, column=0, sticky="nsew")
+        self.txt_logs.configure(state="disabled")
+
+    def _refresh_ports(self) -> None:
+        ports = []
+        try:
+            ports = [p.device for p in list_ports.comports()]
+        except Exception:
+            ports = []
+
+        if not ports:
+            ports = ["COM1", "COM2", "COM3", "COM4"]
+
+        current = self.var_serial_port.get().strip()
+        self.cmb_serial_port["values"] = ports
+        if current and current not in ports:
+            ports = ports + [current]
+            self.cmb_serial_port["values"] = ports
+
+    def _append_log(self, line: str) -> None:
+        self.txt_logs.configure(state="normal")
+        self.txt_logs.insert("end", line + "\n")
+        self.txt_logs.see("end")
+        self.txt_logs.configure(state="disabled")
+
+    def _poll_logs(self) -> None:
+        try:
+            while True:
+                line = self._log_queue.get_nowait()
+                self._append_log(line)
+        except queue.Empty:
+            pass
+        self._update_buttons()
+        self.root.after(100, self._poll_logs)
+
+    def _update_buttons(self) -> None:
+        running = self._runner.is_running()
+        self.btn_start.configure(state=("disabled" if running else "normal"))
+        self.btn_stop.configure(state=("normal" if running else "disabled"))
+        self.lbl_status.configure(text=("Status: running" if running else "Status: stopped"))
+
+    def _cfg_from_ui(self) -> BridgeConfig:
+        serial_port = self.var_serial_port.get().strip()
+        if not serial_port:
+            raise ValueError("Serial port is required")
+
+        ws_path = self.var_ws_path.get().strip() or "/"
+        if not ws_path.startswith("/"):
+            ws_path = "/" + ws_path
+
+        allow_origins = self.var_allow_origins.get().strip() or None
+
+        return BridgeConfig(
+            serial_port=serial_port,
+            baudrate=int(self.var_baudrate.get().strip()),
+            bytesize=int(self.var_bytesize.get().strip()),
+            parity=self.var_parity.get().strip() or "N",
+            stopbits=float(self.var_stopbits.get().strip()),
+            serial_timeout_s=float(self.var_serial_timeout.get().strip()),
+            encoding=self.var_encoding.get().strip() or "utf-8",
+            ws_host=self.var_ws_host.get().strip() or "0.0.0.0",
+            ws_port=int(self.var_ws_port.get().strip()),
+            ws_path=ws_path,
+            allow_origins=allow_origins,
+            send_json=(not self.var_raw.get()),
+            include_raw_bytes_b64=bool(self.var_include_raw_b64.get()),
+            allow_write_to_serial=bool(self.var_allow_write.get()),
+            log_level=self.var_log_level.get().strip() or "INFO",
+        )
+
+    def _start(self) -> None:
+        try:
+            cfg = self._cfg_from_ui()
+        except Exception as e:
+            messagebox.showerror("Invalid config", str(e))
+            return
+
+        self._setup_logging(cfg.log_level)
+        try:
+            self._runner.start(cfg)
+            logging.info("Bridge starting…")
+        except Exception as e:
+            messagebox.showerror("Start failed", str(e))
+
+    def _stop(self) -> None:
+        try:
+            self._runner.stop()
+            logging.info("Stop requested…")
+        except Exception as e:
+            messagebox.showerror("Stop failed", str(e))
+
+    def _save_config(self) -> None:
+        try:
+            cfg = self._cfg_from_ui()
+        except Exception as e:
+            messagebox.showerror("Invalid config", str(e))
+            return
+
+        data = asdict(cfg)
+        try:
+            self.CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            logging.info("Saved config: %s", str(self.CONFIG_PATH))
+        except Exception as e:
+            messagebox.showerror("Save failed", str(e))
+
+    def _apply_config_to_ui(self, data: dict[str, Any]) -> None:
+        def _get(name: str, default: Any) -> Any:
+            return data.get(name, default)
+
+        self.var_serial_port.set(str(_get("serial_port", "COM3")))
+        self.var_baudrate.set(str(_get("baudrate", 9600)))
+        self.var_bytesize.set(str(_get("bytesize", 8)))
+        self.var_parity.set(str(_get("parity", "N")))
+        self.var_stopbits.set(str(_get("stopbits", 1)))
+        self.var_serial_timeout.set(str(_get("serial_timeout_s", 0.2)))
+        self.var_encoding.set(str(_get("encoding", "utf-8")))
+
+        self.var_ws_host.set(str(_get("ws_host", "0.0.0.0")))
+        self.var_ws_port.set(str(_get("ws_port", 8765)))
+        self.var_ws_path.set(str(_get("ws_path", "/")))
+        self.var_allow_origins.set(str(_get("allow_origins", "") or ""))
+
+        send_json = bool(_get("send_json", True))
+        self.var_raw.set(not send_json)
+        self.var_include_raw_b64.set(bool(_get("include_raw_bytes_b64", False)))
+        self.var_allow_write.set(bool(_get("allow_write_to_serial", False)))
+
+        self.var_log_level.set(str(_get("log_level", "INFO")))
+        self._setup_logging(self.var_log_level.get())
+        self._refresh_ports()
+
+    def _load_config(self, best_effort: bool = False) -> None:
+        try:
+            if not self.CONFIG_PATH.exists():
+                if not best_effort:
+                    messagebox.showinfo("Config", f"No config file found at:\n{self.CONFIG_PATH}")
+                return
+            raw = self.CONFIG_PATH.read_text(encoding="utf-8")
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("Config JSON must be an object")
+            self._apply_config_to_ui(data)
+            logging.info("Loaded config: %s", str(self.CONFIG_PATH))
+        except Exception as e:
+            if best_effort:
+                return
+            messagebox.showerror("Load failed", str(e))
+
+    def _on_close(self) -> None:
+        try:
+            self._runner.stop()
+        except Exception:
+            pass
+        self.root.after(200, self.root.destroy)
+
+
+def main() -> None:
+    root = tk.Tk()
+    try:
+        ttk.Style().theme_use("clam")
+    except Exception:
+        pass
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
+

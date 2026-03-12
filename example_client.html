@@ -1,0 +1,394 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Serial → WebSocket Bridge (Client Example)</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0b1020;
+        --panel: #111a33;
+        --panel2: #0f1730;
+        --text: #e9eeff;
+        --muted: #a9b5e6;
+        --ok: #23c483;
+        --bad: #ff4d6d;
+        --warn: #ffcc00;
+        --border: rgba(255, 255, 255, 0.08);
+        --shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+        --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+          "Courier New", monospace;
+      }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, "Helvetica Neue", Arial, "Noto Sans",
+          "Liberation Sans", sans-serif;
+        background: radial-gradient(1200px 700px at 20% 0%, #16265b 0%, var(--bg) 55%) fixed;
+        color: var(--text);
+      }
+      .wrap {
+        max-width: 1100px;
+        margin: 32px auto;
+        padding: 0 16px 40px;
+      }
+      h1 {
+        font-size: 20px;
+        font-weight: 700;
+        margin: 0 0 12px;
+        letter-spacing: 0.2px;
+      }
+      .sub {
+        margin: 0 0 18px;
+        color: var(--muted);
+        line-height: 1.35;
+        font-size: 13px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: 1fr;
+        gap: 14px;
+      }
+      @media (min-width: 900px) {
+        .grid {
+          grid-template-columns: 420px 1fr;
+        }
+      }
+      .card {
+        background: linear-gradient(180deg, var(--panel) 0%, var(--panel2) 100%);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        box-shadow: var(--shadow);
+      }
+      .card .hd {
+        padding: 14px 14px 10px;
+        border-bottom: 1px solid var(--border);
+        display: flex;
+        justify-content: space-between;
+        gap: 10px;
+        align-items: center;
+      }
+      .card .hd .ttl {
+        font-size: 13px;
+        font-weight: 700;
+        color: #f1f4ff;
+      }
+      .card .bd {
+        padding: 14px;
+      }
+      .row {
+        display: grid;
+        grid-template-columns: 1fr;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+      label {
+        font-size: 12px;
+        color: var(--muted);
+      }
+      input[type="text"],
+      textarea {
+        width: 100%;
+        box-sizing: border-box;
+        border: 1px solid var(--border);
+        background: rgba(0, 0, 0, 0.22);
+        color: var(--text);
+        border-radius: 10px;
+        padding: 10px 10px;
+        font-family: var(--mono);
+        font-size: 12px;
+        outline: none;
+      }
+      textarea {
+        min-height: 74px;
+        resize: vertical;
+        line-height: 1.35;
+      }
+      .btns {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+        margin-top: 10px;
+      }
+      button {
+        border: 1px solid var(--border);
+        background: rgba(255, 255, 255, 0.06);
+        color: var(--text);
+        padding: 10px 12px;
+        border-radius: 10px;
+        cursor: pointer;
+        font-weight: 700;
+        font-size: 12px;
+      }
+      button:hover {
+        background: rgba(255, 255, 255, 0.1);
+      }
+      button.primary {
+        background: rgba(35, 196, 131, 0.18);
+        border-color: rgba(35, 196, 131, 0.28);
+      }
+      button.danger {
+        background: rgba(255, 77, 109, 0.16);
+        border-color: rgba(255, 77, 109, 0.26);
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+      .pill {
+        font-family: var(--mono);
+        font-size: 12px;
+        padding: 6px 10px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        color: var(--muted);
+      }
+      .pill.ok {
+        color: #bfffe2;
+        border-color: rgba(35, 196, 131, 0.35);
+        background: rgba(35, 196, 131, 0.12);
+      }
+      .pill.bad {
+        color: #ffd1db;
+        border-color: rgba(255, 77, 109, 0.35);
+        background: rgba(255, 77, 109, 0.12);
+      }
+      .log {
+        padding: 0;
+        margin: 0;
+        list-style: none;
+        max-height: 560px;
+        overflow: auto;
+        font-family: var(--mono);
+        font-size: 12px;
+      }
+      .log li {
+        padding: 10px 14px;
+        border-bottom: 1px solid var(--border);
+        display: grid;
+        grid-template-columns: 110px 1fr;
+        gap: 10px;
+      }
+      .t {
+        color: var(--muted);
+      }
+      .msg {
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .hint {
+        font-size: 12px;
+        color: var(--muted);
+        margin-top: 10px;
+        line-height: 1.35;
+      }
+      .hint code {
+        font-family: var(--mono);
+        font-size: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1>Serial → WebSocket Bridge (Client Example)</h1>
+      <p class="sub">
+        Connect to your Python bridge (default: <code>ws://127.0.0.1:8765/</code>), then watch serial
+        lines appear in real time.
+      </p>
+
+      <div class="grid">
+        <div class="card">
+          <div class="hd">
+            <div class="ttl">Connection</div>
+            <div id="status" class="pill bad">DISCONNECTED</div>
+          </div>
+          <div class="bd">
+            <div class="row">
+              <label for="url">WebSocket URL</label>
+              <input id="url" type="text" value="ws://127.0.0.1:8765/" />
+            </div>
+
+            <div class="btns">
+              <button id="btnConnect" class="primary">Connect</button>
+              <button id="btnDisconnect" class="danger" disabled>Disconnect</button>
+              <button id="btnClear">Clear Log</button>
+            </div>
+
+            <div class="hint">
+              If you opened this file directly (file://) and you enabled origin filtering on the
+              server, you may need to run a local HTTP server instead. Example:
+              <code>python -m http.server 8080</code> then open
+              <code>http://127.0.0.1:8080/example_client.html</code>.
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="hd">
+            <div class="ttl">Serial Stream</div>
+            <div id="counter" class="pill">0 msgs</div>
+          </div>
+          <ul id="log" class="log"></ul>
+        </div>
+      </div>
+
+      <div style="height: 14px"></div>
+
+      <div class="card">
+        <div class="hd">
+          <div class="ttl">Optional: Send to Serial</div>
+          <div class="pill" style="color: var(--warn)">Requires --allow-write-to-serial</div>
+        </div>
+        <div class="bd">
+          <div class="row">
+            <label for="sendText">Message to send</label>
+            <textarea id="sendText" placeholder='Example: {"type":"write","data":"LED_ON\\n"}'></textarea>
+          </div>
+          <div class="btns">
+            <button id="btnSend" disabled>Send</button>
+            <span class="pill" style="font-family: var(--mono); font-size: 11px"
+              >Tip: If you type plain text, it will be wrapped as {"type":"write","data":"..."}.</span
+            >
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      const $ = (id) => document.getElementById(id);
+
+      const statusEl = $("status");
+      const counterEl = $("counter");
+      const logEl = $("log");
+      const urlEl = $("url");
+
+      const btnConnect = $("btnConnect");
+      const btnDisconnect = $("btnDisconnect");
+      const btnClear = $("btnClear");
+      const btnSend = $("btnSend");
+      const sendTextEl = $("sendText");
+
+      let ws = null;
+      let msgCount = 0;
+
+      function setStatus(connected) {
+        if (connected) {
+          statusEl.textContent = "CONNECTED";
+          statusEl.classList.remove("bad");
+          statusEl.classList.add("ok");
+          btnConnect.disabled = true;
+          btnDisconnect.disabled = false;
+          btnSend.disabled = false;
+        } else {
+          statusEl.textContent = "DISCONNECTED";
+          statusEl.classList.remove("ok");
+          statusEl.classList.add("bad");
+          btnConnect.disabled = false;
+          btnDisconnect.disabled = true;
+          btnSend.disabled = true;
+        }
+      }
+
+      function nowTime() {
+        const d = new Date();
+        return d.toLocaleTimeString();
+      }
+
+      function addLogLine(text) {
+        msgCount += 1;
+        counterEl.textContent = `${msgCount} msgs`;
+
+        const li = document.createElement("li");
+        const t = document.createElement("div");
+        const m = document.createElement("div");
+        t.className = "t";
+        m.className = "msg";
+        t.textContent = nowTime();
+        m.textContent = text;
+        li.appendChild(t);
+        li.appendChild(m);
+        logEl.insertBefore(li, logEl.firstChild);
+      }
+
+      function formatIncoming(data) {
+        // default bridge sends JSON: {"type":"serial_line","ts":...,"data":"..."}
+        try {
+          const obj = JSON.parse(data);
+          if (obj && typeof obj === "object") {
+            if (typeof obj.data === "string") return obj.data;
+            return JSON.stringify(obj);
+          }
+        } catch (_) {
+          // raw mode
+        }
+        return data;
+      }
+
+      function safeClose() {
+        if (ws) {
+          try {
+            ws.close();
+          } catch (_) {}
+          ws = null;
+        }
+      }
+
+      btnConnect.addEventListener("click", () => {
+        const url = urlEl.value.trim();
+        if (!url) return;
+
+        safeClose();
+        addLogLine(`(client) connecting to ${url} ...`);
+
+        ws = new WebSocket(url);
+
+        ws.onopen = () => {
+          setStatus(true);
+          addLogLine("(client) connected");
+        };
+        ws.onclose = () => {
+          setStatus(false);
+          addLogLine("(client) disconnected");
+        };
+        ws.onerror = () => {
+          addLogLine("(client) error (check URL / server / firewall)");
+        };
+        ws.onmessage = (ev) => {
+          addLogLine(formatIncoming(ev.data));
+        };
+      });
+
+      btnDisconnect.addEventListener("click", () => {
+        addLogLine("(client) disconnect requested");
+        safeClose();
+        setStatus(false);
+      });
+
+      btnClear.addEventListener("click", () => {
+        logEl.innerHTML = "";
+        msgCount = 0;
+        counterEl.textContent = "0 msgs";
+      });
+
+      btnSend.addEventListener("click", () => {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        const txt = sendTextEl.value;
+        if (!txt.trim()) return;
+
+        // If user types JSON already, send as-is. Otherwise wrap.
+        let payload = txt;
+        try {
+          JSON.parse(txt);
+        } catch (_) {
+          payload = JSON.stringify({ type: "write", data: txt });
+        }
+        ws.send(payload);
+        addLogLine(`(client -> serial) ${payload}`);
+      });
+
+      setStatus(false);
+    </script>
+  </body>
+</html>
+
